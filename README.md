@@ -64,9 +64,87 @@ See the [problem statement](problem_statement.md#input) for how to use the reque
 
 ---
 
-## Output
+## Approach Overview
 
-Write `output.csv` with these columns in this exact order.
+This solution uses a deterministic, three-layer pipeline:
+
+1. **Data Layer** (`code/data_layer.py`): Read-only SQLite indexing of the dataset. Indexes all deliveries, outcomes, scopes, ad limits, AB tests, secondary reports, and video segments. Supports cutoff filtering (as_of date), latest-snapshot selection, multi-line media paths, and peer scope handling. All data retrieval is deterministic — no model calls.
+
+2. **Decision Layer** (`code/decision.py`): Pooled (ad, scope) metrics with a greedy allocator. Handles:
+   - Shared scope caps (total allocation per scope across all ads)
+   - Per-pair ad limits (max spend per ad-scope combination)
+   - Budget reconciliation (allocations + unallocated = budget)
+   - Secondary metric limits (meets_limit checks)
+   - Efficiency ranking: primary value → secondary headroom → outcomes → ad variant IDs
+   - Tie-breaking: secondary headroom → outcomes → IDs (creative tie-break is conservative, 7/37 samples)
+   - Reservation projection regime (10 scored cases from question terms)
+   - Per-ad question terms regime (6 scored cases)
+
+3. **Agent Layer** (`code/agent.py`): Deterministic investigator with max 8 tool steps per case:
+   - brief → scopes → performance → limits → ab_tests → video_segments → inspect_media → validate
+   - Media inspection: SHA-256 hash, optional PIL/ffprobe with graceful degrade
+   - Tie resolution from required-phrase tokens
+   - Creative/comparison triggers (conservative: creative 7/37, comparisons 9/37 samples)
+   - Model hook is decorative (model=None default, model_calls=0 on all traces)
+
+4. **Evaluator** (`code/evaluation/main.py`): Independent recomputation (fixed — previously self-validating). Rebuilds case bundles from dataset, re-validates budget/caps/eligibility/secondary limits/metrics/evidence references/creative/comparison references against the CSV as written. Now uses `validate_plan` + `collect_bundle_ids` from `decision.py` instead of `validate_row` from `agent.py`.
+
+5. **Holdout**: Last 12 samples (case_26..case_35, case_636, case_637) for aggregate-only scoring.
+
+```markdown
+## Setup and Reproduction
+
+### Prerequisites
+- Python 3.12+
+- Stdlib only (no pip installs required)
+- Dataset at `dataset/` relative to repository root
+
+### Build and Run
+```bash
+# From repository root
+python code/main.py --dataset dataset --output output.csv
+```
+
+This generates `output.csv` with 500 rows at the repository root.
+
+### Verify Reproducibility
+```bash
+# Extract code.zip to a clean directory, then:
+python code/main.py --dataset dataset --output regen_output.csv
+# Compare: SHA-256 of both files must match
+# Verified: 802269d7646aa6022a585439669619f25dc72534a52ce810c0e2c3b52349824d
+```
+
+### Run the Evaluator
+```bash
+python code/evaluation/main.py --dataset dataset --output output.csv --traces code/evaluation/traces
+```
+This generates `code/evaluation/evaluation.md` and `code/evaluation/usage_report.md`.
+
+### Test Suite
+```bash
+python -m pytest code/tests/ -v
+# All 68 tests pass
+```
+
+## Output Format
+
+`output.csv` header (exact match):
+```
+case_id,allocations_json,unallocated_budget_usd,decision_metrics_json,creative_recommendations_json,comparisons_json,evidence_refs_json,rationale
+```
+
+- 501 lines total = 1 header + 500 data rows
+- LF line endings only (0 CR bytes)
+- JSON cells: compact single-line JSON arrays (`[{...}]` or `[]`)
+- `null` for pending: decision_metrics primary "value":null with status "unavailable"
+- `0` for measured zero: unallocated_budget_usd numeric
+- rationale: plain string (not JSON array)
+- All JSON cells parse as lists without error
+```
+
+```markdown
+## Output
 
 ```text
 case_id,allocations_json,unallocated_budget_usd,decision_metrics_json,creative_recommendations_json,comparisons_json,evidence_refs_json,rationale
